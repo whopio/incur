@@ -7996,3 +7996,150 @@ describe('--mcp', () => {
     }
   })
 })
+
+describe('serve stderr', () => {
+  async function serveSplit(cli: { serve: Cli.Cli['serve'] }, argv: string[]) {
+    let stdout = ''
+    let stderr = ''
+    let exitCode: number | undefined
+    await cli.serve(argv, {
+      stdout(s) {
+        stdout += s
+      },
+      stderr(s) {
+        stderr += s
+      },
+      exit(code) {
+        exitCode = code
+      },
+    })
+    return {
+      stdout,
+      stderr: stderr.replace(/"duration": "\d+ms"/, '"duration": "<stripped>"'),
+      exitCode,
+    }
+  }
+
+  function createErrorCli() {
+    return Cli.create('test')
+      .command('ok', { run: () => ({ value: 1 }) })
+      .command('fail', {
+        run() {
+          throw new Errors.IncurError({
+            code: 'HTTP_404',
+            message: 'Not found.',
+            exitCode: 4,
+            fields: { category: 'not_found', code: 'ignored', details: { param: 'id' } },
+          })
+        },
+      })
+      .command('invalid', {
+        options: z.object({ status: z.enum(['open', 'paid']) }),
+        run: () => ({}),
+      })
+      .command('stream', {
+        async *run(c) {
+          yield { step: 1 }
+          return c.error({ code: 'BROKE', message: 'Stream broke.', exitCode: 6 })
+        },
+      })
+  }
+
+  test('keeps data on stdout', async () => {
+    const { stdout, stderr, exitCode } = await serveSplit(createErrorCli(), ['ok'])
+    expect(stdout).toBe('value: 1\n')
+    expect(stderr).toBe('')
+    expect(exitCode).toBeUndefined()
+  })
+
+  test('writes a failure to stderr with its exit code and fields', async () => {
+    const { stdout, stderr, exitCode } = await serveSplit(createErrorCli(), [
+      'fail',
+      '--format',
+      'json',
+    ])
+    expect(stdout).toBe('')
+    expect(exitCode).toBe(4)
+    expect(JSON.parse(stderr)).toEqual({
+      category: 'not_found',
+      code: 'HTTP_404',
+      details: { param: 'id' },
+      message: 'Not found.',
+      retryable: false,
+    })
+  })
+
+  test('writes a validation failure to stderr', async () => {
+    const { stdout, stderr, exitCode } = await serveSplit(createErrorCli(), [
+      'invalid',
+      '--status',
+      'bogus',
+    ])
+    expect(stdout).toBe('')
+    expect(stderr).toContain('status')
+    expect(exitCode).toBe(1)
+  })
+
+  test('writes an unknown command to stderr', async () => {
+    const { stdout, stderr, exitCode } = await serveSplit(createErrorCli(), ['nope'])
+    expect(stdout).toBe('')
+    expect(stderr).toContain("'nope' is not a command")
+    expect(exitCode).toBe(1)
+  })
+
+  test('streams chunks to stdout and the failure to stderr', async () => {
+    const { stdout, stderr, exitCode } = await serveSplit(createErrorCli(), ['stream'])
+    expect(stdout).toContain('step: 1')
+    expect(stdout).not.toContain('Stream broke.')
+    expect(stderr).toContain('Stream broke.')
+    expect(exitCode).toBe(6)
+  })
+
+  test('keeps the --full-output envelope on stdout', async () => {
+    const { stdout, stderr, exitCode } = await serveSplit(createErrorCli(), [
+      'fail',
+      '--full-output',
+      '--format',
+      'json',
+    ])
+    expect(stderr).toBe('')
+    expect(exitCode).toBe(4)
+    expect(JSON.parse(stdout)).toMatchObject({
+      ok: false,
+      error: { code: 'HTTP_404', category: 'not_found' },
+    })
+  })
+
+  test('writes failures to stdout when no stderr is given', async () => {
+    const { output, exitCode } = await serve(createErrorCli(), ['fail', '--format', 'json'])
+    expect(JSON.parse(output)).toMatchObject({ code: 'HTTP_404' })
+    expect(exitCode).toBe(4)
+  })
+})
+
+describe('ValidationError exit code', () => {
+  test('a thrown ValidationError carries its exit code and fields', () => {
+    const failure = Command.fromError(
+      new Errors.ValidationError({
+        message: 'Missing required option --title.',
+        fieldErrors: [
+          { path: 'title', expected: 'string', received: '', message: 'Required', missing: true },
+        ],
+        exitCode: 2,
+        fields: { category: 'validation' },
+      }),
+    )
+    expect(failure).toEqual({
+      ok: false,
+      exitCode: 2,
+      error: {
+        category: 'validation',
+        code: 'VALIDATION_ERROR',
+        message: 'Missing required option --title.',
+        fieldErrors: [
+          { path: 'title', expected: 'string', received: '', message: 'Required', missing: true },
+        ],
+      },
+    })
+  })
+})

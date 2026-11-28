@@ -48,6 +48,8 @@ export type Context<
     code: string
     cta?: CtaBlock | undefined
     exitCode?: number | undefined
+    /** Extra machine-readable fields rendered on the error object. */
+    fields?: Record<string, unknown> | undefined
     hint?: string | undefined
     message: string
     retryable?: boolean | undefined

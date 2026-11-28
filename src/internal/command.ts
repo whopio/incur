@@ -29,6 +29,8 @@ export type ErrorOptions = {
   cta?: CtaBlock | undefined
   /** Process exit code. Defaults to `1`. */
   exitCode?: number | undefined
+  /** Extra machine-readable fields rendered on the error object. `code` and `message` win over them. */
+  fields?: Record<string, unknown> | undefined
   /** Actionable hint for the user. */
   hint?: string | undefined
   /** Human-readable error message. */
@@ -217,10 +219,11 @@ export async function execute(command: any, options: execute.Options): Promise<e
 
 /** @internal Builds the failed result for `error()` options. Every transport renders this shape. */
 export function failure(options: ErrorOptions): execute.Failure {
-  const { code, cta, exitCode, hint, message, retryable } = options
+  const { code, cta, exitCode, fields, hint, message, retryable } = options
   return {
     ok: false,
     error: {
+      ...fields,
       code,
       message,
       ...(hint !== undefined ? { hint } : undefined),
@@ -236,7 +239,13 @@ export function fromError(error: unknown): execute.Failure {
   if (error instanceof ValidationError)
     return {
       ok: false,
-      error: { code: 'VALIDATION_ERROR', message: error.message, fieldErrors: error.fieldErrors },
+      error: {
+        ...error.fields,
+        code: 'VALIDATION_ERROR',
+        message: error.message,
+        fieldErrors: error.fieldErrors,
+      },
+      ...(error.exitCode !== undefined ? { exitCode: error.exitCode } : undefined),
     }
   if (error instanceof IncurError) return failure(error)
   return failure({
@@ -319,6 +328,8 @@ export declare namespace execute {
       retryable?: boolean | undefined
       /** Per-field validation errors. */
       fieldErrors?: FieldError[] | undefined
+      /** Extra machine-readable fields passed as `fields`. */
+      [key: string]: unknown
     }
     /** Suggested commands to run next, before the CLI name is prefixed. */
     cta?: CtaBlock | undefined

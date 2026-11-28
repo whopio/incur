@@ -47,6 +47,8 @@ export class IncurError extends BaseError {
   retryable: boolean
   /** Process exit code. When set, `serve()` uses this instead of `1`. */
   exitCode: number | undefined
+  /** Extra machine-readable fields rendered on the error object beside `code` and `message`. */
+  fields: Record<string, unknown> | undefined
 
   constructor(options: IncurError.Options) {
     super(options.message, options.cause ? { cause: options.cause } : undefined)
@@ -55,6 +57,7 @@ export class IncurError extends BaseError {
     this.hint = options.hint
     this.retryable = options.retryable ?? false
     this.exitCode = options.exitCode
+    this.fields = options.fields
   }
 }
 
@@ -81,6 +84,8 @@ export declare namespace IncurError {
     retryable?: boolean | undefined
     /** Process exit code. When set, `serve()` uses this instead of `1`. */
     exitCode?: number | undefined
+    /** Extra machine-readable fields rendered on the error object. `code` and `message` win over them. */
+    fields?: Record<string, unknown> | undefined
     /** The underlying cause. */
     cause?: Error | undefined
   }
@@ -107,10 +112,16 @@ export class ValidationError extends BaseError {
   override name = 'Incur.ValidationError'
   /** Per-field validation errors. */
   fieldErrors: FieldError[]
+  /** Process exit code. When set, `serve()` uses this instead of `1`. */
+  exitCode: number | undefined
+  /** Extra machine-readable fields rendered on the error object. */
+  fields: Record<string, unknown> | undefined
 
   constructor(options: ValidationError.Options) {
     super(options.message, options.cause ? { cause: options.cause } : undefined)
     this.fieldErrors = options.fieldErrors ?? []
+    this.exitCode = options.exitCode
+    this.fields = options.fields
   }
 }
 
@@ -121,6 +132,10 @@ export declare namespace ValidationError {
     message: string
     /** Per-field validation errors. */
     fieldErrors?: FieldError[] | undefined
+    /** Process exit code. When set, `serve()` uses this instead of `1`. */
+    exitCode?: number | undefined
+    /** Extra machine-readable fields rendered on the error object. */
+    fields?: Record<string, unknown> | undefined
     /** The underlying cause. */
     cause?: Error | undefined
   }

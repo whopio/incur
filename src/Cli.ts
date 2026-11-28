@@ -651,6 +651,8 @@ export declare namespace create {
             code: string
             cta?: CtaBlock | undefined
             exitCode?: number | undefined
+            /** Extra machine-readable fields rendered on the error object. */
+            fields?: Record<string, unknown> | undefined
             hint?: string | undefined
             message: string
             retryable?: boolean | undefined
@@ -765,6 +767,11 @@ export declare namespace serve {
     exit?: ((code: number) => void) | undefined
     /** Override stdout writer. Defaults to `process.stdout.write`. */
     stdout?: ((s: string) => void) | undefined
+    /**
+     * Writer for failures. When set, errors are written here instead of `stdout`, so stdout only
+     * carries data; `--full-output` still writes its whole envelope, `ok: false` included, to stdout.
+     */
+    stderr?: ((s: string) => void) | undefined
   }
 }
 
@@ -777,6 +784,7 @@ async function serveImpl(
   options: serveImpl.Options = {},
 ) {
   const stdout = options.stdout ?? ((s: string) => process.stdout.write(s))
+  const stderr = options.stderr ?? stdout
   const exit = options.exit ?? ((code: number) => process.exit(code))
   const tty = process.stdout.isTTY === true
   let human = tty
@@ -792,6 +800,11 @@ async function serveImpl(
 
   function writeln(s: string) {
     stdout(s.endsWith('\n') ? s : `${s}\n`)
+  }
+
+  /** Writes a failure: to `stderr` when the caller gave one, otherwise to stdout. */
+  function errorln(s: string) {
+    stderr(s.endsWith('\n') ? s : `${s}\n`)
   }
 
   async function writeBanner() {
@@ -879,8 +892,8 @@ async function serveImpl(
     builtinFlags = extractBuiltinFlags(argv, { configFlag, update: updateEnabled })
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error)
-    if (human) writeln(formatHumanError({ code: 'UNKNOWN', message }))
-    else writeln(Formatter.format({ code: 'UNKNOWN', message }, 'toon'))
+    if (human) errorln(formatHumanError({ code: 'UNKNOWN', message }))
+    else errorln(Formatter.format({ code: 'UNKNOWN', message }, 'toon'))
     exit(1)
     return
   }
@@ -934,8 +947,8 @@ async function serveImpl(
         message: error instanceof Error ? error.message : String(error),
         ...(error instanceof ValidationError ? { fieldErrors: error.fieldErrors } : undefined),
       }
-      if (human) writeln(formatHumanError(output))
-      else writeln(Formatter.format(output, formatFlag))
+      if (human) errorln(formatHumanError(output))
+      else errorln(Formatter.format(output, formatFlag))
       exit(1)
       return undefined
     }
@@ -971,8 +984,8 @@ async function serveImpl(
         code: 'UPDATE_FAILED',
         message: error instanceof Error ? error.message : String(error),
       }
-      if (human) writeln(formatHumanError(output))
-      else writeln(Formatter.format(output, formatFlag))
+      if (human) errorln(formatHumanError(output))
+      else errorln(Formatter.format(output, formatFlag))
       exit(1)
     }
     return
@@ -1111,7 +1124,7 @@ async function serveImpl(
       return
     }
     if (!shells.includes(shell as any)) {
-      writeln(
+      errorln(
         formatHumanError({
           code: 'INVALID_SHELL',
           message: `Unknown shell '${shell}'. Supported: ${shells.join(', ')}`,
@@ -1151,9 +1164,9 @@ async function serveImpl(
         commands: ctaCommands,
       }
       if (human) {
-        writeln(formatHumanError({ code: 'COMMAND_NOT_FOUND', message }))
-        writeln(formatHumanCta(cta))
-      } else writeln(Formatter.format({ code: 'COMMAND_NOT_FOUND', message, cta }, 'toon'))
+        errorln(formatHumanError({ code: 'COMMAND_NOT_FOUND', message }))
+        errorln(formatHumanCta(cta))
+      } else errorln(Formatter.format({ code: 'COMMAND_NOT_FOUND', message, cta }, 'toon'))
       exit(1)
       return
     }
@@ -1300,9 +1313,9 @@ async function serveImpl(
         commands: ctaCommands,
       }
       if (human) {
-        writeln(formatHumanError({ code: 'COMMAND_NOT_FOUND', message }))
-        writeln(formatHumanCta(cta))
-      } else writeln(Formatter.format({ code: 'COMMAND_NOT_FOUND', message, cta }, 'toon'))
+        errorln(formatHumanError({ code: 'COMMAND_NOT_FOUND', message }))
+        errorln(formatHumanCta(cta))
+      } else errorln(Formatter.format({ code: 'COMMAND_NOT_FOUND', message, cta }, 'toon'))
       exit(1)
       return
     }
@@ -1570,12 +1583,12 @@ async function serveImpl(
       const parent = resolved.path ? `${name} ${resolved.path}` : name
       const suggestion = suggest(resolved.error, resolved.commands.keys())
       const didYouMean = suggestion ? ` Did you mean '${suggestion}'?` : ''
-      writeln(`Error: '${resolved.error}' is not a command for '${parent}'.${didYouMean}`)
+      errorln(`Error: '${resolved.error}' is not a command for '${parent}'.${didYouMean}`)
       exit(1)
       return
     }
     if ('fetchGateway' in resolved) {
-      writeln('--schema is not supported for fetch commands.')
+      errorln('--schema is not supported for fetch commands.')
       exit(1)
       return
     }
@@ -1697,6 +1710,8 @@ async function serveImpl(
         },
       }
     }
+    // Failures go to the error writer; `--full-output` asked for the whole envelope on stdout.
+    const emit = output.ok || fullOutput ? writeln : errorln
     if (tokenCount) {
       const base = output.ok ? output.data : output.error
       const formatted = base != null ? Formatter.format(base, format) : ''
@@ -1707,8 +1722,8 @@ async function serveImpl(
       if (output.ok && output.data != null && renderOutput) {
         const t = truncate(options.renderer?.(output.data) ?? Formatter.format(output.data, format))
         writeln(t.text)
-      } else if (!output.ok) writeln(formatHumanError(output.error))
-      if (cta) writeln(formatHumanCta(cta))
+      } else if (!output.ok) emit(formatHumanError(output.error))
+      if (cta) emit(formatHumanCta(cta))
       return
     }
     if (fullOutput) {
@@ -1736,13 +1751,13 @@ async function serveImpl(
     const base = output.ok ? output.data : output.error
     const formatted = Formatter.format(base, format)
     if (!cta) {
-      if (formatted) writeln(truncate(formatted).text)
+      if (formatted) emit(truncate(formatted).text)
       return
     }
     // Only plain objects can take `cta` as a sibling key without changing shape; spreading an
     // array or other object would turn it into index keys or drop its value.
     const payload = isPlainObject(base) ? { ...base, cta } : { data: base, cta }
-    writeln(truncate(Formatter.format(payload, format)).text)
+    emit(truncate(Formatter.format(payload, format)).text)
   }
 
   function writeFailure(failure: Command.execute.Failure, command: string) {
@@ -1778,11 +1793,11 @@ async function serveImpl(
       commands: ctaCommands,
     }
     if (human && !fullOutput) {
-      writeln(formatHumanError({ code: 'COMMAND_NOT_FOUND', message }))
+      errorln(formatHumanError({ code: 'COMMAND_NOT_FOUND', message }))
       const mergedCta = noticeCta
         ? { ...cta, commands: [...cta.commands, ...noticeCta.commands] }
         : cta
-      writeln(formatHumanCta(mergedCta))
+      errorln(formatHumanCta(mergedCta))
       exit(1)
       return
     }
@@ -1835,6 +1850,7 @@ async function serveImpl(
           truncate,
           write,
           writeln,
+          errorln,
           exit,
         })
         return
@@ -1982,6 +1998,7 @@ async function serveImpl(
       truncate,
       write,
       writeln,
+      errorln,
       exit,
     })
     return
@@ -2000,7 +2017,7 @@ async function serveImpl(
     })
   } else {
     if (human && !formatExplicit && result.error.fieldErrors) {
-      writeln(
+      errorln(
         formatHumanValidationError(
           displayName,
           path,
@@ -2013,7 +2030,7 @@ async function serveImpl(
           configFlag,
         ),
       )
-      exit(1)
+      exit(result.exitCode ?? 1)
       return
     }
 
@@ -3586,6 +3603,7 @@ async function handleStreaming(
     truncate: (s: string) => { text: string; truncated: boolean; nextOffset?: number | undefined }
     write: (output: Output) => void
     writeln: (s: string) => void
+    errorln: (s: string) => void
     exit: (code: number) => void
   },
 ) {
@@ -3598,7 +3616,7 @@ async function handleStreaming(
   const fail = (failure: Command.execute.Failure) => {
     const cta = formatCtaBlock(ctx.name, failure.cta)
     if (useJsonl)
-      ctx.writeln(
+      ctx.errorln(
         JSON.stringify({
           type: 'error',
           ok: false,
@@ -3607,8 +3625,8 @@ async function handleStreaming(
         }),
       )
     else if (incremental) {
-      ctx.writeln(formatHumanError(failure.error))
-      if (cta) ctx.writeln(formatHumanCta(cta))
+      ctx.errorln(formatHumanError(failure.error))
+      if (cta) ctx.errorln(formatHumanCta(cta))
     } else
       ctx.write({
         ok: false,
@@ -4118,6 +4136,8 @@ type CommandDefinition<
       code: string
       cta?: CtaBlock | undefined
       exitCode?: number | undefined
+      /** Extra machine-readable fields rendered on the error object. */
+      fields?: Record<string, unknown> | undefined
       hint?: string | undefined
       message: string
       retryable?: boolean | undefined
