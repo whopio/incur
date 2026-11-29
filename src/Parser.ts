@@ -354,7 +354,8 @@ function formatValidationMessage(
     const values = enumValuesOf(issues[index])
     const detail = values?.length
       ? `expected one of ${values.join(', ')}.`
-      : ensurePeriod(lowerFirst(field.message.replace(/^Invalid input:\s*/i, '').trim()))
+      : ensurePeriod(lowerFirst(field.message.replace(/^Invalid input:\s*/i, '').trim())) ||
+        'invalid value.'
     parts.push(
       field.path
         ? `Invalid value for ${formatFieldLabel(field.path, kind)}: ${detail}`

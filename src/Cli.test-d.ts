@@ -583,3 +583,23 @@ test('globalAlias keys are constrained to globals schema keys', () => {
   const badAlias: Partial<Record<keyof z.output<typeof globals>, string>> = { foo: 'f' }
   void badAlias
 })
+
+test('mapError and serve stderr types', () => {
+  const cli = Cli.create('test', {
+    mapError(failure, error) {
+      expectTypeOf(failure).toEqualTypeOf<Cli.Failure>()
+      expectTypeOf(error).toEqualTypeOf<unknown>()
+      return {
+        ...failure,
+        exitCode: failure.exitCode ?? 1,
+        error: { ...failure.error, category: 'unknown' },
+      }
+    },
+  })
+
+  void cli.serve([], {
+    stdout(_s: string) {},
+    stderr(_s: string) {},
+    exit(_code: number) {},
+  })
+})

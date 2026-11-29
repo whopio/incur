@@ -1177,7 +1177,8 @@ async function serveImpl(
       if (human) {
         errorln(formatHumanError(failure.error))
         errorln(formatHumanCta(cta))
-      } else errorln(Formatter.format({ ...failure.error, cta }, 'toon'))
+      } else
+        errorln(Formatter.format({ ...failure.error, cta }, formatExplicit ? formatFlag : 'toon'))
       exit(failure.exitCode ?? 1)
       return
     }
@@ -1328,7 +1329,8 @@ async function serveImpl(
       if (human) {
         errorln(formatHumanError(failure.error))
         errorln(formatHumanCta(cta))
-      } else errorln(Formatter.format({ ...failure.error, cta }, 'toon'))
+      } else
+        errorln(Formatter.format({ ...failure.error, cta }, formatExplicit ? formatFlag : 'toon'))
       exit(failure.exitCode ?? 1)
       return
     }
@@ -2433,14 +2435,14 @@ async function executeCommand(
       else commandInputOptions[key] = value
     }
     try {
-      globals = options.globals.schema.parse(rawGlobals)
-    } catch (error: any) {
-      const issues: any[] = error?.issues ?? error?.error?.issues ?? []
-      const message = issues.map((i: any) => i.message).join('; ') || 'Validation failed'
+      globals = Parser.zodParse(options.globals.schema, rawGlobals, 'option')
+    } catch (error) {
+      const mapped = Command.fromError(error)
+      const failure = options.mapError ? options.mapError(mapped, error) : mapped
       return jsonResponse(
         {
           ok: false,
-          error: { code: 'VALIDATION_ERROR', message },
+          error: failure.error,
           meta: { command: path, duration: `${Math.round(performance.now() - start)}ms` },
         },
         400,

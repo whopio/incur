@@ -7,6 +7,7 @@ concurrency:
 
 jobs:
   build:
+    if: github.repository == 'wevm/incur'
     runs-on: ubuntu-latest
 
     steps:

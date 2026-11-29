@@ -8218,4 +8218,53 @@ describe('serve stderr and mapError', () => {
       ;(process.stdout as any).isTTY = false
     }
   })
+
+  test('mapError applies to streaming errors and cli.fetch responses', async () => {
+    const mapError: Cli.ErrorMapper = (failure) => ({
+      ...failure,
+      exitCode: failure.exitCode ?? 9,
+      error: { ...failure.error, mapped: true },
+    })
+
+    const cli = Cli.create('test', {
+      globals: z.object({ network: z.enum(['mainnet', 'testnet']).optional() }),
+      mapError,
+    })
+      .command('fail', {
+        run: (c) => c.error({ code: 'BOOM', message: 'Boom.' }),
+      })
+      .command('stream-throw', {
+        async *run() {
+          yield { step: 1 }
+          throw new Error('stream crashed')
+        },
+      })
+
+    const streamed = await serveSplit(cli, ['stream-throw', '--format', 'jsonl'])
+    expect(streamed.exitCode).toBe(9)
+    expect(streamed.stdout).toContain('"step":1')
+    expect(JSON.parse(streamed.stderr)).toMatchObject({
+      type: 'error',
+      ok: false,
+      error: { code: 'UNKNOWN', message: 'stream crashed', mapped: true },
+    })
+
+    const fetched = await cli.fetch(new Request('http://localhost/fail'))
+    expect(fetched.status).toBe(500)
+    expect(await fetched.json()).toMatchObject({
+      ok: false,
+      error: { code: 'BOOM', message: 'Boom.', mapped: true },
+    })
+
+    const badGlobal = await cli.fetch(new Request('http://localhost/fail?network=bogus'))
+    expect(badGlobal.status).toBe(400)
+    expect(await badGlobal.json()).toMatchObject({
+      ok: false,
+      error: {
+        code: 'VALIDATION_ERROR',
+        message: 'Invalid value for --network: expected one of mainnet, testnet.',
+        mapped: true,
+      },
+    })
+  })
 })
