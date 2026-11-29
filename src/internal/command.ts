@@ -92,12 +92,16 @@ export async function execute(command: any, options: execute.Options): Promise<e
       // HTTP mode: positional args from URL path segments, options from body/query
       const parsed = Parser.parse(argv, { args: command.args })
       args = parsed.args
-      parsedOptions = command.options ? Parser.zodParse(command.options, inputOptions) : {}
+      parsedOptions = command.options
+        ? Parser.zodParse(command.options, inputOptions, 'option')
+        : {}
     } else {
       // MCP mode: all params come from inputOptions, split into args vs options
       const split = splitParams(inputOptions, command)
-      args = command.args ? Parser.zodParse(command.args, split.args) : {}
-      parsedOptions = command.options ? Parser.zodParse(command.options, split.options) : {}
+      args = command.args ? Parser.zodParse(command.args, split.args, 'argument') : {}
+      parsedOptions = command.options
+        ? Parser.zodParse(command.options, split.options, 'option')
+        : {}
     }
 
     // Parse env
@@ -209,11 +213,19 @@ export async function execute(command: any, options: execute.Options): Promise<e
       await runCommand()
     }
   } catch (error) {
-    return fromError(error)
+    const mapped = fromError(error)
+    return options.mapError ? options.mapError(mapped, error) : mapped
+  }
+
+  if (result && !('stream' in result) && !result.ok && options.mapError) {
+    return options.mapError(result)
   }
 
   return result ?? { ok: true, data: undefined }
 }
+
+/** Transforms a normalized failure before it is rendered and exited. */
+export type MapError = (failure: execute.Failure, error?: unknown) => execute.Failure
 
 /** @internal Builds the failed result for `error()` options. Every transport renders this shape. */
 export function failure(options: ErrorOptions): execute.Failure {
@@ -236,7 +248,11 @@ export function fromError(error: unknown): execute.Failure {
   if (error instanceof ValidationError)
     return {
       ok: false,
-      error: { code: 'VALIDATION_ERROR', message: error.message, fieldErrors: error.fieldErrors },
+      error: {
+        code: 'VALIDATION_ERROR',
+        message: error.shortMessage,
+        fieldErrors: error.fieldErrors,
+      },
     }
   if (error instanceof IncurError) return failure(error)
   return failure({
@@ -282,6 +298,8 @@ export declare namespace execute {
     globals?: Record<string, unknown> | undefined
     /** Raw parsed options (from query params, JSON body, or MCP params). For CLI, pass `{}`. */
     inputOptions: Record<string, unknown>
+    /** Transforms every normalized failure before it is returned. */
+    mapError?: MapError | undefined
     /** Middleware handlers (root + group + command, already collected). */
     middlewares?: MiddlewareHandler[] | undefined
     /** The CLI name. */
@@ -319,6 +337,8 @@ export declare namespace execute {
       retryable?: boolean | undefined
       /** Per-field validation errors. */
       fieldErrors?: FieldError[] | undefined
+      /** Extra machine-readable fields added by `mapError`. */
+      [key: string]: unknown
     }
     /** Suggested commands to run next, before the CLI name is prefixed. */
     cta?: CtaBlock | undefined

@@ -2,7 +2,6 @@ import type { McpServer, Transport } from '@modelcontextprotocol/server'
 import type { Readable, Writable } from 'node:stream'
 import { z } from 'zod'
 
-import type { ValidationError } from './Errors.js'
 import * as Command from './internal/command.js'
 import { formatCtaBlock, type FormattedCtaBlock, renderCtaText } from './internal/cta.js'
 import * as Json from './internal/json.js'
@@ -36,6 +35,7 @@ export async function serve<const globals extends z.ZodObject<any> | undefined =
     env: options.env,
     fromJsonSchema,
     globals: options.globals,
+    mapError: options.mapError,
     middlewares: options.middlewares as MiddlewareHandler[] | undefined,
     name,
     sendNotification: (notification) => server.server.notification(notification),
@@ -92,6 +92,8 @@ export declare namespace serve {
     globals?: globals | undefined
     /** Override input stream. Defaults to `process.stdin`. */
     input?: Readable | undefined
+    /** Transforms every normalized failure before it is returned. */
+    mapError?: Command.MapError | undefined
     /** Middleware handlers registered on the root CLI. Their `c.globals` is typed from `globals`. */
     middlewares?: MiddlewareHandler<undefined, undefined, globals>[] | undefined
     /** Override output stream. Defaults to `process.stdout`. */
@@ -128,6 +130,7 @@ export async function callTool(
     globals?: z.ZodObject<any> | undefined
     /** Whether `params` were already parsed with the tool's merged input schema, as with direct discovery. Globals are then used as-is instead of being parsed again. */
     parsed?: boolean | undefined
+    mapError?: Command.MapError | undefined
     vars?: z.ZodObject<any> | undefined
   } = {},
 ): Promise<{
@@ -158,11 +161,11 @@ export async function callTool(
       if (!globalKeys.has(key) || argKeys.has(key)) inputOptions[key] = value
     }
     try {
-      globals = options.parsed ? rawGlobals : Parser.zodParse(options.globals, rawGlobals)
+      globals = options.parsed ? rawGlobals : Parser.zodParse(options.globals, rawGlobals, 'option')
     } catch (error) {
-      const { fieldErrors, message } = error as ValidationError
-      const text = JSON.stringify({ code: 'VALIDATION_ERROR', message, fieldErrors })
-      return { content: [{ type: 'text', text }], isError: true }
+      const mapped = Command.fromError(error)
+      const failure = options.mapError ? options.mapError(mapped, error) : mapped
+      return { content: [{ type: 'text', text: JSON.stringify(failure.error) }], isError: true }
     }
   }
 
@@ -174,6 +177,7 @@ export async function callTool(
     formatExplicit: true,
     globals,
     inputOptions,
+    mapError: options.mapError,
     middlewares: allMiddleware,
     name: options.name ?? tool.name,
     parseMode: 'flat',
@@ -187,6 +191,8 @@ export async function callTool(
     // Streaming: send progress notifications per chunk, then return buffered result
     const chunks: unknown[] = []
     const progressToken = options.extra?.mcpReq?._meta?.progressToken
+    const mapFailure = (failure: Command.execute.Failure, error?: unknown) =>
+      options.mapError ? options.mapError(failure, error) : failure
     let i = 0
     let returned: unknown
     try {
@@ -198,7 +204,7 @@ export async function callTool(
         }
         if (Command.isError(value)) {
           await result.stream.return(undefined)
-          return toolFailure(Command.failure(value), options.name ?? tool.name)
+          return toolFailure(mapFailure(Command.failure(value)), options.name ?? tool.name)
         }
         chunks.push(value)
         if (progressToken !== undefined && options.sendNotification)
@@ -208,10 +214,10 @@ export async function callTool(
           })
       }
     } catch (err) {
-      return toolFailure(Command.fromError(err), options.name ?? tool.name)
+      return toolFailure(mapFailure(Command.fromError(err), err), options.name ?? tool.name)
     }
     if (Command.isError(returned))
-      return toolFailure(Command.failure(returned), options.name ?? tool.name)
+      return toolFailure(mapFailure(Command.failure(returned)), options.name ?? tool.name)
     const cta = Command.isOk(returned)
       ? formatCtaBlock(options.name ?? tool.name, returned.cta)
       : undefined
@@ -252,7 +258,10 @@ type ErrorMeta = {
 function toolFailure(failure: Command.execute.Failure, name: string) {
   const { error, exitCode } = failure
   const cta = formatCtaBlock(name, failure.cta)
-  let text = error.fieldErrors ? JSON.stringify(error) : (error.message ?? 'Command failed')
+  let text =
+    error.code === 'VALIDATION_ERROR' && error.fieldErrors?.length
+      ? JSON.stringify(error)
+      : (error.message ?? 'Command failed')
   if (error.hint) text += `\nHint: ${error.hint}`
   if (cta) text += `\n\n${renderCtaText(cta)}`
   return {
@@ -335,6 +344,8 @@ export declare namespace registerTools {
     fromJsonSchema: typeof import('@modelcontextprotocol/server').fromJsonSchema
     /** CLI-level global options schema. */
     globals?: z.ZodObject<any> | undefined
+    /** Transforms every normalized failure before it is returned. */
+    mapError?: Command.MapError | undefined
     /** Middleware handlers registered on the root CLI. */
     middlewares?: MiddlewareHandler[] | undefined
     /** MCP server name. */
@@ -513,6 +524,7 @@ function callOptions(options: registerTools.Options, extra: any) {
     env: options.env,
     extra,
     globals: options.globals,
+    mapError: options.mapError,
     middlewares: options.middlewares,
     name: options.name,
     request: options.request?.(extra),

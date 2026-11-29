@@ -109,7 +109,7 @@ export function parse<
   }
 
   // Validate args through zod
-  const args = argsSchema ? zodParse(argsSchema, rawArgs) : {}
+  const args = argsSchema ? zodParse(argsSchema, rawArgs, 'argument') : {}
 
   const rawDefaults = normalizeOptionDefaults(defaults, optionsSchema, optionNames)
 
@@ -123,7 +123,7 @@ export function parse<
   const mergedOptions = { ...rawDefaults, ...rawArgvOptions }
 
   // Validate options through zod
-  const parsedOptions = optionsSchema ? zodParse(optionsSchema, mergedOptions) : {}
+  const parsedOptions = optionsSchema ? zodParse(optionsSchema, mergedOptions, 'option') : {}
 
   return { args, options: parsedOptions } as parse.ReturnType<args, options>
 }
@@ -261,26 +261,120 @@ function setOption(
   }
 }
 
+/** Which input surface a schema validates, used to format human-readable validation messages. */
+export type FieldKind = 'argument' | 'option' | 'env'
+
 /** Wraps zod schema.parse(), converting ZodError to ValidationError. */
-export function zodParse(schema: z.ZodObject<any>, data: Record<string, unknown>) {
+export function zodParse(
+  schema: z.ZodObject<any>,
+  data: Record<string, unknown>,
+  kind?: FieldKind,
+) {
   try {
     return schema.parse(data)
   } catch (err: any) {
     const issues: any[] = err?.issues ?? err?.error?.issues ?? []
-    const fieldErrors: FieldError[] = issues.map((issue: any) => ({
-      code: issue.code,
-      missing: !hasPath(data, issue.path ?? []),
-      path: (issue.path ?? []).join('.'),
-      expected: issue.expected ?? '',
-      received: issue.received ?? '',
-      message: issue.message ?? '',
-    }))
+    const fieldErrors: FieldError[] = issues.map((issue: any) => {
+      const missing = !hasPath(data, issue.path ?? [])
+      const values = enumValuesOf(issue)
+      return {
+        code: issue.code,
+        missing,
+        path: (issue.path ?? []).join('.'),
+        expected: issue.expected || (values?.length ? values.join(' | ') : ''),
+        received: issue.received ?? '',
+        message: missing ? 'Required.' : (issue.message ?? ''),
+      }
+    })
+    const message =
+      formatValidationMessage(fieldErrors, issues, kind) ||
+      issues.map((i: any) => i.message).join('; ') ||
+      'Validation failed'
     throw new ValidationError({
-      message: issues.map((i: any) => i.message).join('; ') || 'Validation failed',
+      message,
       fieldErrors,
       cause: err instanceof Error ? err : undefined,
     })
   }
+}
+
+/** Extracts string enum values from a Zod issue (direct enum or nullable union of enums). */
+function enumValuesOf(issue: any): string[] | undefined {
+  if (Array.isArray(issue?.values)) {
+    const strings = issue.values.filter((v: unknown): v is string => typeof v === 'string')
+    return strings.length > 0 && strings.length === issue.values.length ? strings : undefined
+  }
+  if (issue?.code === 'invalid_union' && Array.isArray(issue.errors)) {
+    const values: string[] = []
+    for (const branch of issue.errors) {
+      if (!Array.isArray(branch) || branch.length !== 1) return undefined
+      const inner = branch[0]
+      if (inner?.code === 'invalid_type' && inner.expected === 'null') continue
+      if (inner?.code === 'invalid_value' && Array.isArray(inner.values)) {
+        const strings = inner.values.filter((v: unknown): v is string => typeof v === 'string')
+        if (strings.length !== inner.values.length) return undefined
+        values.push(...strings)
+        continue
+      }
+      return undefined
+    }
+    return values.length > 0 ? values : undefined
+  }
+  return undefined
+}
+
+function formatFieldLabel(path: string, kind: FieldKind): string {
+  if (!path) return kind
+  if (kind === 'argument') return `<${path}>`
+  if (kind === 'env') return path
+  const [head, ...tail] = path.split('.')
+  const flag = `--${toKebab(head!)}`
+  return tail.length > 0 ? `${flag}.${tail.join('.')}` : flag
+}
+
+function formatValidationMessage(
+  fieldErrors: FieldError[],
+  issues: any[],
+  kind?: FieldKind,
+): string | undefined {
+  if (!kind || fieldErrors.length === 0) return undefined
+  const noun = kind === 'env' ? 'environment variable' : kind
+  const missing = fieldErrors.filter((field) => field.missing)
+  const parts: string[] = []
+  if (missing.length === 1) {
+    parts.push(`Missing required ${noun} ${formatFieldLabel(missing[0]!.path, kind)}.`)
+  } else if (missing.length > 1) {
+    parts.push(
+      `Missing required ${noun}s ${missing.map((field) => formatFieldLabel(field.path, kind)).join(', ')}.`,
+    )
+  }
+  for (let index = 0; index < fieldErrors.length; index++) {
+    const field = fieldErrors[index]!
+    if (field.missing) continue
+    const values = enumValuesOf(issues[index])
+    const detail = values?.length
+      ? `expected one of ${values.join(', ')}.`
+      : ensurePeriod(lowerFirst(field.message.replace(/^Invalid input:\s*/i, '').trim()))
+    parts.push(
+      field.path
+        ? `Invalid value for ${formatFieldLabel(field.path, kind)}: ${detail}`
+        : capitalize(detail),
+    )
+  }
+  return parts.join(' ') || undefined
+}
+
+function ensurePeriod(text: string): string {
+  if (!text) return text
+  return /[.!?]$/.test(text) ? text : `${text}.`
+}
+
+function lowerFirst(text: string): string {
+  return text ? text[0]!.toLowerCase() + text.slice(1) : text
+}
+
+function capitalize(text: string): string {
+  return text ? text[0]!.toUpperCase() + text.slice(1) : text
 }
 
 /** Checks whether the raw input contains the full issue path. */
@@ -307,7 +401,7 @@ export function parseEnv<const env extends z.ZodObject<any>>(
     const value = source[key]
     if (value !== undefined) raw[key] = coerceEnv(value, field as z.ZodType)
   }
-  return zodParse(schema, raw) as z.output<env>
+  return zodParse(schema, raw, 'env') as z.output<env>
 }
 
 /** Coerces an env var string to the type expected by the schema field. */
@@ -554,7 +648,7 @@ export function parseGlobals<const globals extends z.ZodObject<any>>(
   for (const [name, value] of Object.entries(rawOptions))
     rawOptions[name] = coerce(value, name, schema)
 
-  const parsed = zodParse(schema, rawOptions) as z.output<globals>
+  const parsed = zodParse(schema, rawOptions, 'option') as z.output<globals>
   return { parsed, rest }
 }
 

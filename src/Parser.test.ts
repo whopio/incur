@@ -589,11 +589,9 @@ describe('parseGlobals', () => {
 
   test('handles short aliases', () => {
     const schema = z.object({ rpcUrl: z.string() })
-    const result = Parser.parseGlobals(
-      ['-r', 'http://example.com', 'deploy'],
-      schema,
-      { rpcUrl: 'r' },
-    )
+    const result = Parser.parseGlobals(['-r', 'http://example.com', 'deploy'], schema, {
+      rpcUrl: 'r',
+    })
     expect(result.parsed).toEqual({ rpcUrl: 'http://example.com' })
     expect(result.rest).toEqual(['deploy'])
   })
@@ -696,9 +694,9 @@ describe('parseGlobals', () => {
       output: z.string(),
       verbose: z.boolean().default(false),
     })
-    expect(() => Parser.parseGlobals(['-ov', 'file'], schema, { output: 'o', verbose: 'v' })).toThrow(
-      /must be last/,
-    )
+    expect(() =>
+      Parser.parseGlobals(['-ov', 'file'], schema, { output: 'o', verbose: 'v' }),
+    ).toThrow(/must be last/)
   })
 
   test('short flag value-taking as last in stacked alias', () => {
@@ -798,5 +796,57 @@ describe('parseGlobals', () => {
         rest: ['deploy', '-d', '--network=y'],
       })
     })
+  })
+})
+
+describe('ValidationError concise messages', () => {
+  test('formats missing option, missing arg, and kebab-case option cleanly', () => {
+    expect(() =>
+      Parser.parse([], {
+        options: z.object({ saveDev: z.string() }),
+      }),
+    ).toThrow(
+      expect.objectContaining({
+        name: 'Incur.ValidationError',
+        shortMessage: 'Missing required option --save-dev.',
+      }),
+    )
+
+    expect(() =>
+      Parser.parse([], {
+        args: z.object({ id: z.string() }),
+      }),
+    ).toThrow(
+      expect.objectContaining({
+        name: 'Incur.ValidationError',
+        shortMessage: 'Missing required argument <id>.',
+      }),
+    )
+  })
+
+  test('lists enum values on direct and nullable union enums', () => {
+    try {
+      Parser.parse(['--status', 'bogus'], {
+        options: z.object({ status: z.enum(['open', 'paid']) }),
+      })
+      expect.unreachable()
+    } catch (error: any) {
+      expect(error.shortMessage).toBe('Invalid value for --status: expected one of open, paid.')
+      expect(error.fieldErrors[0].expected).toBe('open | paid')
+    }
+
+    const nullableEnum = z.fromJSONSchema({
+      type: 'object',
+      properties: {
+        status: { anyOf: [{ type: 'string', enum: ['open', 'paid'] }, { type: 'null' }] },
+      },
+    }) as z.ZodObject<any>
+    try {
+      Parser.parse(['--status', 'bogus'], { options: nullableEnum })
+      expect.unreachable()
+    } catch (error: any) {
+      expect(error.shortMessage).toBe('Invalid value for --status: expected one of open, paid.')
+      expect(error.fieldErrors[0].expected).toBe('open | paid')
+    }
   })
 })

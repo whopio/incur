@@ -36,6 +36,8 @@ import * as McpSource from './McpSource.js'
 import type { Context as MiddlewareContext, Handler as MiddlewareHandler } from './middleware.js'
 import * as Openapi from './Openapi.js'
 export type { MiddlewareHandler }
+export type Failure = Command.execute.Failure
+export type ErrorMapper = Command.MapError
 import * as Parser from './Parser.js'
 import type { Register } from './Register.js'
 import * as Schema from './Schema.js'
@@ -426,6 +428,7 @@ export function create(
         description: def.description,
         envSchema: def.env,
         globals: globalsDesc,
+        mapError: def.mapError,
         mcpHandler,
         middlewares,
         name,
@@ -467,6 +470,7 @@ export function create(
         envSchema: def.env,
         format: def.format,
         globals: globalsDesc,
+        mapError: def.mapError,
         mcp: def.mcp,
         middlewares,
         outputPolicy: def.outputPolicy,
@@ -627,6 +631,11 @@ export declare namespace create {
      */
     outputPolicy?: OutputPolicy | undefined
     /**
+     * Transforms every command and framework failure before it is rendered and exited. Receives
+     * the normalized failure and, when it came from a thrown value, that underlying error.
+     */
+    mapError?: ErrorMapper | undefined
+    /**
      * Renders command output in human mode, when stdout is a TTY and no `--format` or `--json` is
      * passed. Return `null` to fall back to the default formatter.
      */
@@ -763,6 +772,11 @@ export declare namespace serve {
     env?: Record<string, string | undefined> | undefined
     /** Override exit handler. Defaults to `process.exit`. */
     exit?: ((code: number) => void) | undefined
+    /**
+     * Writer for failures. When set, errors are written here instead of `stdout`, so stdout only
+     * carries data; `--full-output` still writes its whole envelope, `ok: false` included, to stdout.
+     */
+    stderr?: ((s: string) => void) | undefined
     /** Override stdout writer. Defaults to `process.stdout.write`. */
     stdout?: ((s: string) => void) | undefined
   }
@@ -777,7 +791,10 @@ async function serveImpl(
   options: serveImpl.Options = {},
 ) {
   const stdout = options.stdout ?? ((s: string) => process.stdout.write(s))
+  const stderr = options.stderr ?? stdout
   const exit = options.exit ?? ((code: number) => process.exit(code))
+  const mapFailure = (failure: Command.execute.Failure, error?: unknown): Command.execute.Failure =>
+    options.mapError ? options.mapError(failure, error) : failure
   const tty = process.stdout.isTTY === true
   let human = tty
   const configEnabled = options.config !== undefined
@@ -792,6 +809,11 @@ async function serveImpl(
 
   function writeln(s: string) {
     stdout(s.endsWith('\n') ? s : `${s}\n`)
+  }
+
+  /** Writes a failure: to `stderr` when the caller gave one, otherwise to stdout. */
+  function errorln(s: string) {
+    stderr(s.endsWith('\n') ? s : `${s}\n`)
   }
 
   async function writeBanner() {
@@ -878,10 +900,10 @@ async function serveImpl(
   try {
     builtinFlags = extractBuiltinFlags(argv, { configFlag, update: updateEnabled })
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error)
-    if (human) writeln(formatHumanError({ code: 'UNKNOWN', message }))
-    else writeln(Formatter.format({ code: 'UNKNOWN', message }, 'toon'))
-    exit(1)
+    const failure = mapFailure(Command.fromError(error), error)
+    if (human) errorln(formatHumanError(failure.error))
+    else errorln(Formatter.format(failure.error, 'toon'))
+    exit(failure.exitCode ?? 1)
     return
   }
 
@@ -929,14 +951,10 @@ async function serveImpl(
       return result.rest
     } catch (error) {
       // Report like command option errors
-      const output = {
-        code: error instanceof ValidationError ? 'VALIDATION_ERROR' : 'UNKNOWN',
-        message: error instanceof Error ? error.message : String(error),
-        ...(error instanceof ValidationError ? { fieldErrors: error.fieldErrors } : undefined),
-      }
-      if (human) writeln(formatHumanError(output))
-      else writeln(Formatter.format(output, formatFlag))
-      exit(1)
+      const failure = mapFailure(Command.fromError(error), error)
+      if (human) errorln(formatHumanError(failure.error))
+      else errorln(Formatter.format(failure.error, formatFlag))
+      exit(failure.exitCode ?? 1)
       return undefined
     }
   }
@@ -967,13 +985,16 @@ async function serveImpl(
         writeln(lines.join('\n'))
       } else writeln(Formatter.format(result, formatFlag))
     } catch (error) {
-      const output = {
-        code: 'UPDATE_FAILED',
-        message: error instanceof Error ? error.message : String(error),
-      }
-      if (human) writeln(formatHumanError(output))
-      else writeln(Formatter.format(output, formatFlag))
-      exit(1)
+      const failure = mapFailure(
+        Command.failure({
+          code: 'UPDATE_FAILED',
+          message: error instanceof Error ? error.message : String(error),
+        }),
+        error,
+      )
+      if (human) errorln(formatHumanError(failure.error))
+      else errorln(Formatter.format(failure.error, formatFlag))
+      exit(failure.exitCode ?? 1)
     }
     return
   }
@@ -984,6 +1005,7 @@ async function serveImpl(
       middlewares: options.middlewares,
       env: options.envSchema,
       globals: options.globals?.schema,
+      mapError: options.mapError,
       vars: options.vars,
       version: options.version,
       ...(options.mcp?.instructions ? { instructions: options.mcp.instructions } : undefined),
@@ -1111,13 +1133,14 @@ async function serveImpl(
       return
     }
     if (!shells.includes(shell as any)) {
-      writeln(
-        formatHumanError({
+      const failure = mapFailure(
+        Command.failure({
           code: 'INVALID_SHELL',
           message: `Unknown shell '${shell}'. Supported: ${shells.join(', ')}`,
         }),
       )
-      exit(1)
+      errorln(formatHumanError(failure.error))
+      exit(failure.exitCode ?? 1)
       return
     }
     const names = [name, ...(options.aliases ?? [])]
@@ -1150,11 +1173,12 @@ async function serveImpl(
         description: ctaCommands.length === 1 ? 'Suggested command:' : 'Suggested commands:',
         commands: ctaCommands,
       }
+      const failure = mapFailure(Command.failure({ code: 'COMMAND_NOT_FOUND', message }))
       if (human) {
-        writeln(formatHumanError({ code: 'COMMAND_NOT_FOUND', message }))
-        writeln(formatHumanCta(cta))
-      } else writeln(Formatter.format({ code: 'COMMAND_NOT_FOUND', message, cta }, 'toon'))
-      exit(1)
+        errorln(formatHumanError(failure.error))
+        errorln(formatHumanCta(cta))
+      } else errorln(Formatter.format({ ...failure.error, cta }, 'toon'))
+      exit(failure.exitCode ?? 1)
       return
     }
     if (!skillsSub) {
@@ -1194,16 +1218,15 @@ async function serveImpl(
         )
         writeln(lines.join('\n'))
       } catch (err) {
-        writeln(
-          Formatter.format(
-            {
-              code: 'LIST_SKILLS_FAILED',
-              message: err instanceof Error ? err.message : String(err),
-            },
-            formatExplicit ? formatFlag : 'toon',
-          ),
+        const failure = mapFailure(
+          Command.failure({
+            code: 'LIST_SKILLS_FAILED',
+            message: err instanceof Error ? err.message : String(err),
+          }),
+          err,
         )
-        exit(1)
+        errorln(Formatter.format(failure.error, formatExplicit ? formatFlag : 'toon'))
+        exit(failure.exitCode ?? 1)
       }
       return
     }
@@ -1266,13 +1289,15 @@ async function serveImpl(
         writeln(Formatter.format(output, formatExplicit ? formatFlag : 'toon'))
       }
     } catch (err) {
-      writeln(
-        Formatter.format(
-          { code: 'SYNC_SKILLS_FAILED', message: err instanceof Error ? err.message : String(err) },
-          formatExplicit ? formatFlag : 'toon',
-        ),
+      const failure = mapFailure(
+        Command.failure({
+          code: 'SYNC_SKILLS_FAILED',
+          message: err instanceof Error ? err.message : String(err),
+        }),
+        err,
       )
-      exit(1)
+      errorln(Formatter.format(failure.error, formatExplicit ? formatFlag : 'toon'))
+      exit(failure.exitCode ?? 1)
     }
     return
   }
@@ -1299,11 +1324,12 @@ async function serveImpl(
         description: ctaCommands.length === 1 ? 'Suggested command:' : 'Suggested commands:',
         commands: ctaCommands,
       }
+      const failure = mapFailure(Command.failure({ code: 'COMMAND_NOT_FOUND', message }))
       if (human) {
-        writeln(formatHumanError({ code: 'COMMAND_NOT_FOUND', message }))
-        writeln(formatHumanCta(cta))
-      } else writeln(Formatter.format({ code: 'COMMAND_NOT_FOUND', message, cta }, 'toon'))
-      exit(1)
+        errorln(formatHumanError(failure.error))
+        errorln(formatHumanCta(cta))
+      } else errorln(Formatter.format({ ...failure.error, cta }, 'toon'))
+      exit(failure.exitCode ?? 1)
       return
     }
     if (!mcpSub) {
@@ -1364,13 +1390,15 @@ async function serveImpl(
           ),
         )
     } catch (err) {
-      writeln(
-        Formatter.format(
-          { code: 'MCP_ADD_FAILED', message: err instanceof Error ? err.message : String(err) },
-          formatExplicit ? formatFlag : 'toon',
-        ),
+      const failure = mapFailure(
+        Command.failure({
+          code: 'MCP_ADD_FAILED',
+          message: err instanceof Error ? err.message : String(err),
+        }),
+        err,
       )
-      exit(1)
+      errorln(Formatter.format(failure.error, formatExplicit ? formatFlag : 'toon'))
+      exit(failure.exitCode ?? 1)
     }
     return
   }
@@ -1570,12 +1598,12 @@ async function serveImpl(
       const parent = resolved.path ? `${name} ${resolved.path}` : name
       const suggestion = suggest(resolved.error, resolved.commands.keys())
       const didYouMean = suggestion ? ` Did you mean '${suggestion}'?` : ''
-      writeln(`Error: '${resolved.error}' is not a command for '${parent}'.${didYouMean}`)
+      errorln(`Error: '${resolved.error}' is not a command for '${parent}'.${didYouMean}`)
       exit(1)
       return
     }
     if ('fetchGateway' in resolved) {
-      writeln('--schema is not supported for fetch commands.')
+      errorln('--schema is not supported for fetch commands.')
       exit(1)
       return
     }
@@ -1697,6 +1725,8 @@ async function serveImpl(
         },
       }
     }
+    // Failures go to the error writer; `--full-output` asked for the whole envelope on stdout.
+    const emit = output.ok || fullOutput ? writeln : errorln
     if (tokenCount) {
       const base = output.ok ? output.data : output.error
       const formatted = base != null ? Formatter.format(base, format) : ''
@@ -1707,8 +1737,8 @@ async function serveImpl(
       if (output.ok && output.data != null && renderOutput) {
         const t = truncate(options.renderer?.(output.data) ?? Formatter.format(output.data, format))
         writeln(t.text)
-      } else if (!output.ok) writeln(formatHumanError(output.error))
-      if (cta) writeln(formatHumanCta(cta))
+      } else if (!output.ok) emit(formatHumanError(output.error))
+      if (cta) emit(formatHumanCta(cta))
       return
     }
     if (fullOutput) {
@@ -1736,13 +1766,13 @@ async function serveImpl(
     const base = output.ok ? output.data : output.error
     const formatted = Formatter.format(base, format)
     if (!cta) {
-      if (formatted) writeln(truncate(formatted).text)
+      if (formatted) emit(truncate(formatted).text)
       return
     }
     // Only plain objects can take `cta` as a sibling key without changing shape; spreading an
     // array or other object would turn it into index keys or drop its value.
     const payload = isPlainObject(base) ? { ...base, cta } : { data: base, cta }
-    writeln(truncate(Formatter.format(payload, format)).text)
+    emit(truncate(Formatter.format(payload, format)).text)
   }
 
   function writeFailure(failure: Command.execute.Failure, command: string) {
@@ -1777,25 +1807,26 @@ async function serveImpl(
       description: ctaCommands.length === 1 ? 'Suggested command:' : 'Suggested commands:',
       commands: ctaCommands,
     }
+    const failure = mapFailure(Command.failure({ code: 'COMMAND_NOT_FOUND', message }))
     if (human && !fullOutput) {
-      writeln(formatHumanError({ code: 'COMMAND_NOT_FOUND', message }))
+      errorln(formatHumanError(failure.error))
       const mergedCta = noticeCta
         ? { ...cta, commands: [...cta.commands, ...noticeCta.commands] }
         : cta
-      writeln(formatHumanCta(mergedCta))
-      exit(1)
+      errorln(formatHumanCta(mergedCta))
+      exit(failure.exitCode ?? 1)
       return
     }
     write({
       ok: false,
-      error: { code: 'COMMAND_NOT_FOUND', message },
+      error: failure.error,
       meta: {
         command: effective.error,
         cta,
         duration: `${Math.round(performance.now() - start)}ms`,
       },
     })
-    exit(1)
+    exit(failure.exitCode ?? 1)
     return
   }
 
@@ -1835,6 +1866,8 @@ async function serveImpl(
           truncate,
           write,
           writeln,
+          errorln,
+          mapFailure,
           exit,
         })
         return
@@ -1852,15 +1885,7 @@ async function serveImpl(
           },
         })
       } else {
-        write({
-          ok: false,
-          error: Fetch.parseError(output),
-          meta: {
-            command: path,
-            duration: `${Math.round(performance.now() - start)}ms`,
-          },
-        })
-        exit(1)
+        writeFailure(mapFailure(Command.failure(Fetch.parseError(output))), path)
       }
     }
 
@@ -1890,7 +1915,7 @@ async function serveImpl(
         }
         const handleMwSentinel = (result: unknown) => {
           if (!isSentinel(result) || result[sentinel] !== 'error') return
-          writeFailure(Command.failure(result as ErrorResult), path)
+          writeFailure(mapFailure(Command.failure(result as ErrorResult)), path)
         }
         const composed = fetchMiddleware.reduceRight(
           (next: () => Promise<void>, mw) => async () => {
@@ -1903,7 +1928,7 @@ async function serveImpl(
         await runFetch()
       }
     } catch (error) {
-      writeFailure(Command.fromError(error), path)
+      writeFailure(mapFailure(Command.fromError(error), error), path)
     }
     return
   }
@@ -1943,7 +1968,7 @@ async function serveImpl(
         loader: options.config?.loader,
       })
     } catch (error) {
-      writeFailure(Command.fromError(error), path)
+      writeFailure(mapFailure(Command.fromError(error), error), path)
       return
     }
   }
@@ -1959,6 +1984,7 @@ async function serveImpl(
     formatExplicit,
     globals,
     inputOptions: {},
+    mapError: options.mapError,
     middlewares: allMiddleware,
     name,
     path,
@@ -1982,6 +2008,8 @@ async function serveImpl(
       truncate,
       write,
       writeln,
+      errorln,
+      mapFailure,
       exit,
     })
     return
@@ -1999,8 +2027,14 @@ async function serveImpl(
       },
     })
   } else {
-    if (human && !formatExplicit && result.error.fieldErrors) {
-      writeln(
+    if (
+      human &&
+      !formatExplicit &&
+      result.error.code === 'VALIDATION_ERROR' &&
+      result.error.fieldErrors &&
+      result.error.fieldErrors.length > 0
+    ) {
+      errorln(
         formatHumanValidationError(
           displayName,
           path,
@@ -2013,7 +2047,7 @@ async function serveImpl(
           configFlag,
         ),
       )
-      exit(1)
+      exit(result.exitCode ?? 1)
       return
     }
 
@@ -2032,6 +2066,8 @@ declare namespace fetchImpl {
     globals?: GlobalsDescriptor | undefined
     /** Group-level middleware collected during command resolution. */
     groupMiddlewares?: MiddlewareHandler[] | undefined
+    /** Transforms every normalized failure before it is returned. */
+    mapError?: ErrorMapper | undefined
     mcpHandler?:
       | ((
           req: Request,
@@ -2040,6 +2076,7 @@ declare namespace fetchImpl {
             middlewares?: MiddlewareHandler[] | undefined
             env?: z.ZodObject<any> | undefined
             globals?: z.ZodObject<any> | undefined
+            mapError?: ErrorMapper | undefined
             vars?: z.ZodObject<any> | undefined
           },
         ) => Promise<Response>)
@@ -2069,6 +2106,7 @@ function createMcpHttpHandler(
           middlewares?: MiddlewareHandler[] | undefined
           env?: z.ZodObject<any> | undefined
           globals?: z.ZodObject<any> | undefined
+          mapError?: ErrorMapper | undefined
           vars?: z.ZodObject<any> | undefined
         }
       | undefined,
@@ -2089,6 +2127,7 @@ function createMcpHttpHandler(
       env: mcpOptions?.env,
       fromJsonSchema,
       globals: mcpOptions?.globals,
+      mapError: mcpOptions?.mapError,
       middlewares: mcpOptions?.middlewares,
       name,
       request: (extra) => extra?.http?.req,
@@ -2117,6 +2156,7 @@ function createMcpHttpHandler(
       middlewares?: MiddlewareHandler[] | undefined
       env?: z.ZodObject<any> | undefined
       globals?: z.ZodObject<any> | undefined
+      mapError?: ErrorMapper | undefined
       vars?: z.ZodObject<any> | undefined
     },
   ): Promise<Response> => {
@@ -2234,6 +2274,7 @@ async function fetchImpl(
       middlewares: options.middlewares,
       env: options.envSchema,
       globals: options.globals?.schema,
+      mapError: options.mapError,
       vars: options.vars,
     })
 
@@ -2415,6 +2456,7 @@ async function executeCommand(
     formatExplicit: true,
     globals,
     inputOptions: commandInputOptions,
+    mapError: options.mapError,
     middlewares: allMiddleware,
     name: options.name ?? path,
     parseMode: 'split',
@@ -2435,12 +2477,15 @@ async function executeCommand(
       duration: `${Math.round(performance.now() - start)}ms`,
       ...(cta ? { cta } : undefined),
     })
-    const errorRecord = (failure: Command.execute.Failure) => ({
-      type: 'error',
-      ok: false,
-      error: failure.error,
-      meta: meta(formatCtaBlock(options.name ?? path, failure.cta)),
-    })
+    const errorRecord = (failure: Command.execute.Failure, error?: unknown) => {
+      const mapped = options.mapError ? options.mapError(failure, error) : failure
+      return {
+        type: 'error',
+        ok: false,
+        error: mapped.error,
+        meta: meta(formatCtaBlock(options.name ?? path, mapped.cta)),
+      }
+    }
     const stream = new ReadableStream({
       async cancel() {
         await iterator.return(undefined)
@@ -2482,7 +2527,7 @@ async function executeCommand(
 
           controller.enqueue(encoder.encode(Json.stringify({ type: 'chunk', data: value }) + '\n'))
         } catch (error) {
-          const record = errorRecord(Command.fromError(error))
+          const record = errorRecord(Command.fromError(error), error)
           controller.enqueue(encoder.encode(Json.stringify(record) + '\n'))
           controller.close()
         }
@@ -2725,6 +2770,8 @@ declare namespace serveImpl {
     format?: Formatter.Format | undefined
     /** Global options schema and alias map. */
     globals?: GlobalsDescriptor | undefined
+    /** Transforms every command and framework failure before it is rendered and exited. */
+    mapError?: ErrorMapper | undefined
     /** Middleware handlers registered on the root CLI. */
     middlewares?: MiddlewareHandler[] | undefined
     /** CLI-level default output policy. */
@@ -3586,6 +3633,8 @@ async function handleStreaming(
     truncate: (s: string) => { text: string; truncated: boolean; nextOffset?: number | undefined }
     write: (output: Output) => void
     writeln: (s: string) => void
+    errorln: (s: string) => void
+    mapFailure: (failure: Command.execute.Failure, error?: unknown) => Command.execute.Failure
     exit: (code: number) => void
   },
 ) {
@@ -3595,10 +3644,11 @@ async function handleStreaming(
   const incremental = useJsonl || (!ctx.formatExplicit && ctx.format === 'toon')
 
   // Renders a yielded or returned `error()`, or a thrown error converted to one, then exits.
-  const fail = (failure: Command.execute.Failure) => {
+  const fail = (raw: Command.execute.Failure, error?: unknown) => {
+    const failure = ctx.mapFailure(raw, error)
     const cta = formatCtaBlock(ctx.name, failure.cta)
     if (useJsonl)
-      ctx.writeln(
+      (ctx.fullOutput ? ctx.writeln : ctx.errorln)(
         JSON.stringify({
           type: 'error',
           ok: false,
@@ -3607,8 +3657,8 @@ async function handleStreaming(
         }),
       )
     else if (incremental) {
-      ctx.writeln(formatHumanError(failure.error))
-      if (cta) ctx.writeln(formatHumanCta(cta))
+      ctx.errorln(formatHumanError(failure.error))
+      if (cta) ctx.errorln(formatHumanCta(cta))
     } else
       ctx.write({
         ok: false,
@@ -3661,7 +3711,7 @@ async function handleStreaming(
         )
       else if (cta) ctx.writeln(formatHumanCta(cta))
     } catch (error) {
-      fail(Command.fromError(error))
+      fail(Command.fromError(error), error)
     }
   } else {
     // Buffered output: collect all chunks, write as single value
@@ -3696,7 +3746,7 @@ async function handleStreaming(
         },
       })
     } catch (error) {
-      fail(Command.fromError(error))
+      fail(Command.fromError(error), error)
     }
   }
 }
