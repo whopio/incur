@@ -223,11 +223,11 @@ export function failure(options: ErrorOptions): execute.Failure {
   return {
     ok: false,
     error: {
-      ...fields,
       code,
       message,
       ...(hint !== undefined ? { hint } : undefined),
       ...(retryable !== undefined ? { retryable } : undefined),
+      ...extraFields(fields),
     },
     ...(cta ? { cta } : undefined),
     ...(exitCode !== undefined ? { exitCode } : undefined),
@@ -240,10 +240,10 @@ export function fromError(error: unknown): execute.Failure {
     return {
       ok: false,
       error: {
-        ...error.fields,
         code: 'VALIDATION_ERROR',
         message: error.message,
         fieldErrors: error.fieldErrors,
+        ...extraFields(error.fields),
       },
       ...(error.exitCode !== undefined ? { exitCode: error.exitCode } : undefined),
     }
@@ -252,6 +252,13 @@ export function fromError(error: unknown): execute.Failure {
     code: 'UNKNOWN',
     message: error instanceof Error ? error.message : String(error),
   })
+}
+
+/** @internal `fields` without the keys every error object already sets, which win over them. */
+function extraFields(fields: Record<string, unknown> | undefined) {
+  if (!fields) return undefined
+  const { code: _code, message: _message, ...rest } = fields
+  return rest
 }
 
 /** @internal Splits flat params into args vs options using schema shapes. */
