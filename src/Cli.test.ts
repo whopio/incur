@@ -7996,3 +7996,275 @@ describe('--mcp', () => {
     }
   })
 })
+
+describe('serve stderr and mapError', () => {
+  async function serveSplit(cli: { serve: Cli.Cli['serve'] }, argv: string[]) {
+    let stdout = ''
+    let stderr = ''
+    let exitCode: number | undefined
+    await cli.serve(argv, {
+      stdout(s) {
+        stdout += s
+      },
+      stderr(s) {
+        stderr += s
+      },
+      exit(code) {
+        exitCode = code
+      },
+    })
+    return {
+      stdout,
+      stderr: stderr.replace(/"duration": "\d+ms"/, '"duration": "<stripped>"'),
+      exitCode,
+    }
+  }
+
+  function createErrorCli(mapError?: Cli.ErrorMapper) {
+    return Cli.create('test', { mapError })
+      .command('ok', { run: () => ({ value: 1 }) })
+      .command('fail', {
+        run() {
+          throw new Errors.IncurError({
+            code: 'HTTP_404',
+            message: 'Not found.',
+            exitCode: 4,
+          })
+        },
+      })
+      .command('sentinel', {
+        run(c) {
+          return c.error({ code: 'NOT_AUTHENTICATED', message: 'Log in first.' })
+        },
+      })
+      .command('invalid', {
+        options: z.object({ status: z.enum(['open', 'paid']) }),
+        run: () => ({}),
+      })
+      .command('manual-validation', {
+        run() {
+          throw new Errors.ValidationError({ message: 'Pass --a or --b.' })
+        },
+      })
+      .command('stream', {
+        async *run(c) {
+          yield { step: 1 }
+          return c.error({ code: 'BROKE', message: 'Stream broke.', exitCode: 6 })
+        },
+      })
+  }
+
+  test('keeps data on stdout and writes failures to stderr', async () => {
+    const ok = await serveSplit(createErrorCli(), ['ok'])
+    expect(ok.stdout).toBe('value: 1\n')
+    expect(ok.stderr).toBe('')
+    expect(ok.exitCode).toBeUndefined()
+
+    const fail = await serveSplit(createErrorCli(), ['fail', '--format', 'json'])
+    expect(fail.stdout).toBe('')
+    expect(fail.exitCode).toBe(4)
+    expect(JSON.parse(fail.stderr)).toEqual({
+      code: 'HTTP_404',
+      message: 'Not found.',
+      retryable: false,
+    })
+  })
+
+  test('writes concise validation errors without raw zod Details to stderr', async () => {
+    const { stdout, stderr, exitCode } = await serveSplit(createErrorCli(), [
+      'invalid',
+      '--status',
+      'bogus',
+      '--format',
+      'json',
+    ])
+    expect(stdout).toBe('')
+    expect(exitCode).toBe(1)
+    const parsed = JSON.parse(stderr)
+    expect(parsed.code).toBe('VALIDATION_ERROR')
+    expect(parsed.message).toBe('Invalid value for --status: expected one of open, paid.')
+    expect(parsed.message).not.toContain('Details:')
+    expect(parsed.fieldErrors[0].expected).toBe('open | paid')
+  })
+
+  test('streams chunks to stdout and errors to stderr, except --full-output', async () => {
+    const normal = await serveSplit(createErrorCli(), ['stream', '--format', 'jsonl'])
+    expect(normal.stdout).toContain('"step":1')
+    expect(normal.stdout).not.toContain('Stream broke.')
+    expect(normal.stderr).toContain('Stream broke.')
+    expect(normal.exitCode).toBe(6)
+
+    const full = await serveSplit(createErrorCli(), [
+      'stream',
+      '--format',
+      'jsonl',
+      '--full-output',
+    ])
+    expect(full.stderr).toBe('')
+    expect(full.stdout).toContain('Stream broke.')
+    expect(full.exitCode).toBe(6)
+  })
+
+  test('keeps --full-output envelope on stdout and defaults stderr to stdout when omitted', async () => {
+    const full = await serveSplit(createErrorCli(), ['fail', '--full-output', '--format', 'json'])
+    expect(full.stderr).toBe('')
+    expect(full.exitCode).toBe(4)
+    expect(JSON.parse(full.stdout)).toMatchObject({ ok: false, error: { code: 'HTTP_404' } })
+
+    const fallback = await serve(createErrorCli(), ['fail', '--format', 'json'])
+    expect(JSON.parse(fallback.output)).toMatchObject({ code: 'HTTP_404' })
+    expect(fallback.exitCode).toBe(4)
+  })
+
+  test('mapError classifies thrown, sentinel, validation, parse, builtin, and unknown command errors', async () => {
+    const mapError: Cli.ErrorMapper = (failure, error) => {
+      if (error instanceof Errors.ParseError) {
+        return {
+          ...failure,
+          exitCode: 2,
+          error: {
+            code: 'VALIDATION_ERROR',
+            message: `${error.shortMessage}.`,
+            category: 'validation',
+            exitCode: 2,
+          },
+        }
+      }
+      const exitCode =
+        failure.error.code === 'VALIDATION_ERROR'
+          ? 2
+          : failure.error.code === 'NOT_AUTHENTICATED'
+            ? 3
+            : (failure.exitCode ?? 1)
+      const category = exitCode === 2 ? 'validation' : exitCode === 3 ? 'auth' : 'other'
+      return {
+        ...failure,
+        exitCode,
+        error: { ...failure.error, category, exitCode },
+      }
+    }
+
+    const cli = createErrorCli(mapError)
+
+    const sentinel = await serveSplit(cli, ['sentinel', '--format', 'json'])
+    expect(sentinel.exitCode).toBe(3)
+    expect(JSON.parse(sentinel.stderr)).toEqual({
+      code: 'NOT_AUTHENTICATED',
+      message: 'Log in first.',
+      category: 'auth',
+      exitCode: 3,
+    })
+
+    const parseErr = await serveSplit(cli, ['ok', '--bogus', '--format', 'json'])
+    expect(parseErr.exitCode).toBe(2)
+    expect(JSON.parse(parseErr.stderr)).toEqual({
+      code: 'VALIDATION_ERROR',
+      message: 'Unknown flag: --bogus.',
+      category: 'validation',
+      exitCode: 2,
+    })
+
+    const builtinErr = await serveSplit(cli, ['ok', '--token-limit', 'nope'])
+    expect(builtinErr.exitCode).toBe(2)
+    expect(builtinErr.stdout).toBe('')
+    expect(builtinErr.stderr).toContain('VALIDATION_ERROR')
+
+    const missingCmd = await serveSplit(cli, ['nope', '--format', 'json'])
+    expect(missingCmd.exitCode).toBe(1)
+    expect(JSON.parse(missingCmd.stderr)).toMatchObject({
+      code: 'COMMAND_NOT_FOUND',
+      category: 'other',
+      exitCode: 1,
+    })
+  })
+
+  test('TTY mode uses formatHumanError for non-VALIDATION_ERROR with fieldErrors and empty-fieldErrors ValidationError', async () => {
+    ;(process.stdout as any).isTTY = true
+    try {
+      const cli = createErrorCli((failure) =>
+        failure.error.code === 'HTTP_404'
+          ? {
+              ...failure,
+              error: {
+                ...failure.error,
+                fieldErrors: [
+                  {
+                    path: 'id',
+                    expected: '',
+                    received: '',
+                    missing: true,
+                    message: 'Not found.',
+                  },
+                ],
+              },
+            }
+          : { ...failure, exitCode: 2 },
+      )
+
+      const apiErr = await serveSplit(cli, ['fail'])
+      expect(apiErr.exitCode).toBe(4)
+      expect(apiErr.stderr).toContain('Error (HTTP_404): Not found.')
+      expect(apiErr.stderr).not.toContain('See below for usage.')
+
+      const manual = await serveSplit(cli, ['manual-validation'])
+      expect(manual.exitCode).toBe(2)
+      expect(manual.stderr).toContain('Error (VALIDATION_ERROR): Pass --a or --b.')
+      expect(manual.stderr).not.toContain('See below for usage.')
+
+      const schema = await serveSplit(cli, ['invalid'])
+      expect(schema.exitCode).toBe(2)
+      expect(schema.stderr).toContain('Error: missing required option --status')
+    } finally {
+      ;(process.stdout as any).isTTY = false
+    }
+  })
+
+  test('mapError applies to streaming errors and cli.fetch responses', async () => {
+    const mapError: Cli.ErrorMapper = (failure) => ({
+      ...failure,
+      exitCode: failure.exitCode ?? 9,
+      error: { ...failure.error, mapped: true },
+    })
+
+    const cli = Cli.create('test', {
+      globals: z.object({ network: z.enum(['mainnet', 'testnet']).optional() }),
+      mapError,
+    })
+      .command('fail', {
+        run: (c) => c.error({ code: 'BOOM', message: 'Boom.' }),
+      })
+      .command('stream-throw', {
+        async *run() {
+          yield { step: 1 }
+          throw new Error('stream crashed')
+        },
+      })
+
+    const streamed = await serveSplit(cli, ['stream-throw', '--format', 'jsonl'])
+    expect(streamed.exitCode).toBe(9)
+    expect(streamed.stdout).toContain('"step":1')
+    expect(JSON.parse(streamed.stderr)).toMatchObject({
+      type: 'error',
+      ok: false,
+      error: { code: 'UNKNOWN', message: 'stream crashed', mapped: true },
+    })
+
+    const fetched = await cli.fetch(new Request('http://localhost/fail'))
+    expect(fetched.status).toBe(500)
+    expect(await fetched.json()).toMatchObject({
+      ok: false,
+      error: { code: 'BOOM', message: 'Boom.', mapped: true },
+    })
+
+    const badGlobal = await cli.fetch(new Request('http://localhost/fail?network=bogus'))
+    expect(badGlobal.status).toBe(400)
+    expect(await badGlobal.json()).toMatchObject({
+      ok: false,
+      error: {
+        code: 'VALIDATION_ERROR',
+        message: 'Invalid value for --network: expected one of mainnet, testnet.',
+        mapped: true,
+      },
+    })
+  })
+})

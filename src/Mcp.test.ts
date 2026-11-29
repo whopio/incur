@@ -1436,4 +1436,43 @@ describe('globals', () => {
       fieldErrors: [{ code: 'invalid_value', missing: false, path: 'network' }],
     })
   })
+
+  test('applies mapError and keeps non-validation fieldErrors as plain message text', async () => {
+    const commands = new Map<string, any>([
+      [
+        'fail',
+        {
+          run: (c: any) => c.error({ code: 'HTTP_400', message: 'Invalid visibility.' }),
+        },
+      ],
+    ])
+    const [tool] = Mcp.collectTools(commands, [])
+
+    const result = await Mcp.callTool(
+      tool!,
+      {},
+      {
+        mapError: (failure) => ({
+          ...failure,
+          exitCode: 2,
+          error: {
+            ...failure.error,
+            fieldErrors: [
+              {
+                path: 'visibility',
+                expected: '',
+                received: '',
+                missing: false,
+                message: 'Invalid visibility.',
+              },
+            ],
+          },
+        }),
+      },
+    )
+
+    expect(result.isError).toBe(true)
+    expect(result.content[0]!.text).toBe('Invalid visibility.')
+    expect(result._meta?.error).toEqual({ code: 'HTTP_400', exitCode: 2 })
+  })
 })
